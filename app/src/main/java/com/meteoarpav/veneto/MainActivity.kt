@@ -31,6 +31,7 @@ class MainActivity : Activity() {
 
     private var previsioni: Previsioni? = null
     private var zonaScelta: String = ZONA_PREDEFINITA
+    private var giornoScelto: Int = 0
     private val fileCache by lazy { File(filesDir, "bollettino_utenti.xml") }
 
     private val blu = Color.parseColor("#1E6FB8")
@@ -148,7 +149,36 @@ class MainActivity : Activity() {
         contenuto.removeAllViews()
         val zona = p.zone.firstOrNull { it.id == zonaScelta } ?: p.zone.firstOrNull() ?: return
 
-        zona.scadenze.forEach { contenuto.addView(schedaScadenza(it)) }
+        // Raggruppa le scadenze per giorno: "lun 23 novembre mattina" → "lun 23"
+        val giorni = LinkedHashMap<String, MutableList<Scadenza>>()
+        zona.scadenze.forEach { s ->
+            val chiave = s.data.trim().split(Regex("\\s+")).take(2).joinToString(" ").lowercase()
+            giorni.getOrPut(chiave) { mutableListOf() }.add(s)
+        }
+        val elenco = giorni.entries.toList()
+        if (elenco.isNotEmpty()) {
+            if (giornoScelto !in elenco.indices) giornoScelto = 0
+
+            // Riga di colonne, una per giorno (come su meteo.it)
+            val riga = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(4), 0, dp(10))
+            }
+            elenco.forEachIndexed { i, (chiave, scad) ->
+                riga.addView(colonnaGiorno(chiave, scad, i == giornoScelto) {
+                    giornoScelto = i; disegna()
+                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(2); marginEnd = dp(2)
+                })
+            }
+            contenuto.addView(riga)
+
+            // Dettaglio del giorno scelto
+            val (chiave, scad) = elenco[giornoScelto]
+            contenuto.addView(testo(nomeGiornoCompleto(chiave, scad.first().data), 18f, blu, grassetto = true)
+                .apply { setPadding(dp(4), 0, 0, dp(8)) })
+            scad.forEach { contenuto.addView(schedaScadenza(it)) }
+        }
 
         // Bollettino testuale "Meteo Veneto" (se la zona è di montagna, anche Dolomiti Meteo)
         val montagna = zona.id in setOf("1", "2", "3", "4", "8")
@@ -161,6 +191,73 @@ class MainActivity : Activity() {
                 "App non ufficiale, gratuita e senza pubblicità.", 12f, grigio
         ).apply { setPadding(0, dp(20), 0, 0) })
     }
+
+    /** Colonna di un giorno: nome, data, icona, massima, minima, pioggia. */
+    private fun colonnaGiorno(chiave: String, scad: List<Scadenza>, scelto: Boolean, alTocco: () -> Unit): View {
+        val parti = chiave.split(" ")
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(2), dp(10), dp(2), dp(10))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(if (scelto) blu else sfondoScheda)
+            }
+            isClickable = true
+            setOnClickListener { alTocco() }
+        }
+        val chiaro = if (scelto) Color.WHITE else Color.BLACK
+        val tenue = if (scelto) Color.parseColor("#DDE9F6") else grigio
+
+        col.addView(testo(maiuscola(parti.getOrElse(0) { "" }), 15f, chiaro, grassetto = true).centrato())
+        col.addView(testo(parti.getOrElse(1) { "" }, 12f, tenue).centrato())
+
+        // Icona: quella del pomeriggio se c'è, altrimenti la prima
+        val principale = scad.lastOrNull { it.simbolo.isNotBlank() } ?: scad.first()
+        val icona = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        col.addView(icona, LinearLayout.LayoutParams(dp(46), dp(46)).apply { topMargin = dp(6); bottomMargin = dp(6) })
+        Rete.caricaImmagine(icona, principale.simbolo, cacheDir)
+
+        val (min, max) = minMax(scad)
+        col.addView(testo(max?.let { "$it°" } ?: "–", 16f,
+            if (scelto) Color.WHITE else Color.parseColor("#D9382B"), grassetto = true).centrato())
+        col.addView(testo(min?.let { "$it°" } ?: "–", 14f,
+            if (scelto) Color.parseColor("#CFE3FF") else Color.parseColor("#1E6FB8")).centrato())
+
+        val prob = scad.mapNotNull {
+            Regex("(\\d+)\\s*%").find(it.valore("Probabilita' precipitazione"))?.groupValues?.get(1)?.toIntOrNull()
+        }.maxOrNull()
+        col.addView(testo(prob?.let { "💧$it%" } ?: "", 12f, tenue).centrato().apply { setPadding(0, dp(4), 0, 0) })
+        return col
+    }
+
+    /** Dai valori tipo "min 3/5 C" e "max 8/10 C" ricava ("3/5", "8/10"). */
+    private fun minMax(scad: List<Scadenza>): Pair<String?, String?> {
+        var min: String? = null
+        var max: String? = null
+        val regola = Regex("(min|max)\\s*(-?\\d+(?:\\s*/\\s*-?\\d+)?)", RegexOption.IGNORE_CASE)
+        scad.forEach { s ->
+            val t = s.valore("Temperatura").ifBlank {
+                s.voci.firstOrNull { it.titolo.startsWith("Temperatura") && it.valore.isNotBlank() }?.valore ?: ""
+            }
+            regola.findAll(t).forEach { m ->
+                val v = m.groupValues[2].replace(" ", "")
+                if (m.groupValues[1].lowercase() == "min") { if (min == null) min = v } else { if (max == null) max = v }
+            }
+        }
+        return min to max
+    }
+
+    private fun nomeGiornoCompleto(chiave: String, dataCompleta: String): String {
+        val nomi = mapOf("lun" to "Lunedì", "mar" to "Martedì", "mer" to "Mercoledì", "gio" to "Giovedì",
+            "ven" to "Venerdì", "sab" to "Sabato", "dom" to "Domenica")
+        val parole = dataCompleta.trim().split(Regex("\\s+"))
+        val giorno = nomi[parole.getOrElse(0) { "" }.lowercase().take(3)] ?: maiuscola(parole.getOrElse(0) { "" })
+        val resto = parole.drop(1).filter { it.lowercase() !in setOf("mattina", "pomeriggio", "sera", "notte") }
+        return (listOf(giorno) + resto).joinToString(" ").ifBlank { maiuscola(chiave) }
+    }
+
+    private fun TextView.centrato(): TextView = apply { gravity = Gravity.CENTER; textAlignment = View.TEXT_ALIGNMENT_CENTER }
 
     private fun schedaScadenza(s: Scadenza): View {
         val scheda = LinearLayout(this).apply {
